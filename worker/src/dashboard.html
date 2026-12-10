@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1018">
+  <title>RoboDash Lap Counter</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0b1018;--panel:#131c28;--panel2:#182434;--line:#263648;--muted:#9aafc4;--text:#f4f8fc;--cyan:#4de0d1;--lime:#b5f36d;--red:#ff7474;--amber:#ffd166}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -30%,#1d3346 0,var(--bg) 62%);color:var(--text);font:16px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}
+    header{display:flex;align-items:center;justify-content:space-between;padding:18px clamp(16px,4vw,48px);border-bottom:1px solid var(--line);position:sticky;top:0;background:#0b1018eF;backdrop-filter:blur(10px);z-index:2}
+    h1{font-size:clamp(20px,3vw,30px);letter-spacing:.04em;margin:0}h1 span{color:var(--cyan)}.status{display:flex;align-items:center;gap:9px;color:var(--muted);font-weight:700}.dot{width:11px;height:11px;border-radius:50%;background:var(--red);box-shadow:0 0 14px currentColor}.status.online{color:var(--lime)}.status.online .dot{background:var(--lime)}
+    main{max-width:1450px;margin:auto;padding:clamp(16px,3vw,36px)}.hero{display:grid;grid-template-columns:1.2fr 1fr 1fr 1fr;gap:14px}.card{background:linear-gradient(145deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:20px;min-width:0}.label{text-transform:uppercase;letter-spacing:.12em;color:var(--muted);font-size:12px;font-weight:800}.big{font-size:clamp(34px,6vw,72px);line-height:1.04;font-weight:850;margin:10px 0 0;overflow-wrap:anywhere}.team-big{color:var(--cyan)}.sub{color:var(--muted);margin-top:8px;font-size:14px}.lap-count{color:var(--lime)}.time-value{font-variant-numeric:tabular-nums;font-size:clamp(27px,4vw,48px);font-weight:800;margin-top:16px;white-space:nowrap}
+    .section{margin-top:24px}.section-title{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:0 0 12px}.section-title h2{font-size:19px;margin:0}.section-title p{margin:0;color:var(--muted);font-size:13px}
+    .table-wrap{overflow:auto;border:1px solid var(--line);border-radius:13px;background:var(--panel)}table{border-collapse:collapse;width:100%;min-width:550px}th,td{text-align:left;padding:13px 16px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.1em}tr:last-child td{border-bottom:0}tbody tr:first-child td{color:var(--lime);font-weight:750}.rank{color:var(--muted);width:64px}
+    .controls{display:grid;grid-template-columns:1fr 1.1fr;gap:14px}.control-card h2{margin:0 0 15px;font-size:19px}.row{display:flex;gap:9px;align-items:end;flex-wrap:wrap;margin:10px 0}.field{display:grid;gap:5px;color:var(--muted);font-size:13px;font-weight:700}input,select,button{font:inherit;color:var(--text);background:#0d1520;border:1px solid #35485b;border-radius:9px;padding:10px 12px}input:focus,select:focus,button:focus{outline:2px solid var(--cyan);outline-offset:1px}button{cursor:pointer;font-weight:750;transition:filter .15s,transform .15s}button:hover{filter:brightness(1.2)}button:active{transform:translateY(1px)}button.primary{background:#087f78;border-color:#21b9ad}button.warn{border-color:#a35858;color:#ffb5b5}button:disabled{opacity:.42;cursor:not-allowed}.admin-note,.message{color:var(--muted);font-size:13px}.message{min-height:20px;margin-top:8px}.danger{color:var(--red)}.success{color:var(--lime)}.admin-layout{display:flex;justify-content:space-between;gap:15px;align-items:center}.admin-layout h2{margin:0}.pill{font-size:12px;border:1px solid var(--line);padding:4px 9px;border-radius:100px;color:var(--muted)}.badge{color:var(--amber);font-size:12px;font-weight:800}.history{display:grid;gap:8px}.run{display:flex;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#0f1722}.run small{display:block;color:var(--muted);margin-top:3px}.right{font-variant-numeric:tabular-nums;text-align:right}.footer{color:var(--muted);font-size:12px;text-align:center;padding:30px 12px}
+    @media(max-width:850px){.hero{grid-template-columns:repeat(2,1fr)}.controls{grid-template-columns:1fr}}@media(max-width:520px){header{padding:14px}.hero{grid-template-columns:1fr 1fr;gap:9px}.card{padding:14px;border-radius:12px}.big{font-size:clamp(29px,11vw,49px)}.time-value{font-size:clamp(22px,7vw,34px)}main{padding:14px}.hide-mobile{display:none}.admin-layout{align-items:flex-start;flex-direction:column}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1><span>ROBO</span>DASH <span class="hide-mobile">/ LAP COUNTER</span></h1>
+    <div id="connection" class="status"><i class="dot"></i><span>Connecting</span></div>
+  </header>
+  <main>
+    <section class="hero" aria-label="Current run">
+      <article class="card"><div class="label">Current team</div><div id="current-team" class="big team-big">--</div><div id="run-state" class="sub">No active run</div></article>
+      <article class="card"><div class="label">Lap count</div><div id="lap-count" class="big lap-count">0 / 0</div><div class="sub">Completed crossings</div></article>
+      <article class="card"><div class="label">Last lap</div><div id="last-lap" class="time-value">--</div><div class="sub">ESP32 clock difference</div></article>
+      <article class="card"><div class="label">Best lap</div><div id="best-lap" class="time-value">--</div><div class="sub">Measured laps only</div></article>
+    </section>
+
+    <section class="section">
+      <div class="section-title"><h2>Leaderboard</h2><label class="field">Sort by
+        <select id="sort-mode"><option value="best">Best lap</option><option value="total">Total measured time</option></select>
+      </label></div>
+      <div class="table-wrap"><table><thead><tr><th>Rank</th><th>Team</th><th>Laps</th><th>Best lap</th><th>Total time</th></tr></thead><tbody id="leaderboard"><tr><td colspan="5">Waiting for race data…</td></tr></tbody></table></div>
+    </section>
+
+    <section class="section card">
+      <div class="section-title"><h2>Admin controls</h2><span id="admin-status" class="pill">Read-only</span></div>
+      <div id="login-row" class="row">
+        <label class="field">Admin password<input id="admin-password" type="password" autocomplete="current-password"></label>
+        <button id="login" class="primary">Unlock controls</button>
+      </div>
+      <div id="admin-controls" hidden>
+        <div class="controls">
+          <div class="card control-card">
+            <h2>Run setup</h2>
+            <div class="row">
+              <label class="field">Active team<select id="team"></select></label>
+              <label class="field">Laps required<input id="target-laps" type="number" min="1" max="999" value="5"></label>
+              <button id="apply-setup">Apply</button>
+            </div>
+            <div class="row">
+              <button id="start" class="primary">Start run</button>
+              <button id="stop">Stop run</button>
+              <button id="reset" class="warn">Reset run</button>
+            </div>
+            <p class="admin-note">Start the robot only after the run is active. Team and lap target are locked during a run.</p>
+          </div>
+          <div class="card control-card">
+            <h2>Race tools</h2>
+            <div class="row">
+              <button id="undo" class="warn">Undo last lap</button>
+              <button id="simulate">Simulate crossing</button>
+              <button id="export">Export CSV</button>
+            </div>
+            <p class="admin-note">Simulation is synthetic test data; it is not an ESP32 clock result.</p>
+            <div id="message" class="message" role="status"></div>
+          </div>
+        </div>
+      </div>
+      <div id="login-message" class="message" role="status"></div>
+    </section>
+
+    <section class="section">
+      <div class="section-title"><h2>Recent runs</h2><p>Persisted on the Worker</p></div>
+      <div id="history" class="history"><div class="sub">No runs yet.</div></div>
+    </section>
+  </main>
+  <footer class="footer">RoboDash · Official lap durations use the ESP32 monotonic clock; arrival time is never used for lap timing.</footer>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const teamSelect = $("team");
+    for (let i = 1; i <= 56; i++) {
+      const option = document.createElement("option");
+      option.value = `T${String(i).padStart(2, "0")}`;
+      option.textContent = option.value;
+      teamSelect.append(option);
+    }
+
+    let socket;
+    let retryTimer;
+    let adminUnlocked = false;
+    let state = null;
+    let reconnectDelay = 500;
+
+    function connect() {
+      clearTimeout(retryTimer);
+      const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(`${scheme}//${location.host}/ws?role=dashboard`);
+      socket.addEventListener("open", () => {
+        reconnectDelay = 500;
+        $("connection").classList.add("online");
+        $("connection").querySelector("span").textContent = "Connected";
+        if (adminUnlocked) send({ type: "admin_auth", password: $("admin-password").value });
+      });
+      socket.addEventListener("message", (event) => {
+        let message;
+        try { message = JSON.parse(event.data); } catch { return; }
+        if (message.type === "snapshot") render(message);
+        if (message.type === "admin_auth") {
+          adminUnlocked = message.ok;
+          $("admin-controls").hidden = !adminUnlocked;
+          $("login-row").hidden = adminUnlocked;
+          $("admin-status").textContent = adminUnlocked ? "Admin unlocked" : "Read-only";
+          setMessage($("login-message"), message.message || (adminUnlocked ? "Admin controls enabled" : ""), !message.ok);
+          if (adminUnlocked && state) render(state);
+        }
+        if (message.type === "error" || message.type === "notice") {
+          setMessage($("message"), message.message, message.type === "error");
+        }
+      });
+      socket.addEventListener("close", offline);
+      socket.addEventListener("error", () => socket.close());
+    }
+
+    function offline() {
+      $("connection").classList.remove("online");
+      $("connection").querySelector("span").textContent = "Offline · reconnecting";
+      retryTimer = setTimeout(connect, reconnectDelay);
+      reconnectDelay = Math.min(10000, reconnectDelay * 1.7);
+    }
+
+    function send(data) {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
+      else setMessage($("message"), "Dashboard is offline; command was not sent.", true);
+    }
+
+    function setMessage(node, text, isError) {
+      node.textContent = text || "";
+      node.className = `message ${isError ? "danger" : "success"}`;
+    }
+
+    function formatTime(ms) {
+      if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return "--";
+      return `${(Number(ms) / 1000).toFixed(3)} s`;
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, (char) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+      })[char]);
+    }
+
+    function render(data) {
+      state = data;
+      const run = data.activeRun;
+      $("current-team").textContent = run ? run.team : data.settings.activeTeam || "--";
+      $("run-state").textContent = run
+        ? `RUNNING · ${run.status}${run.simulated ? " · TEST DATA" : ""}`
+        : "No active run";
+      $("lap-count").textContent = run ? `${run.lapCount} / ${run.targetLaps}` : "0 / 0";
+      $("last-lap").textContent = run && run.laps.length
+        ? formatTime([...run.laps].reverse().find((lap) => lap.lapMs !== null)?.lapMs)
+        : "--";
+      $("best-lap").textContent = formatTime(run?.bestLapMs);
+      teamSelect.value = data.settings.activeTeam || "T01";
+      $("target-laps").value = data.settings.targetLaps || 5;
+      renderLeaderboard(data.leaderboard || []);
+      renderHistory(data.runs || []);
+      if (adminUnlocked) {
+        $("start").disabled = !!run;
+        $("stop").disabled = !run;
+        $("reset").disabled = !(run || (data.runs || []).some((item) => item.team === data.settings.activeTeam && item.status !== "reset"));
+        $("apply-setup").disabled = !!run;
+      }
+    }
+
+    function renderLeaderboard(rows) {
+      const mode = $("sort-mode").value;
+      const sorted = rows.filter((row) => row.lapCount > 0).sort((a, b) => {
+        const aValue = mode === "best" ? a.bestLapMs : a.totalTimeMs;
+        const bValue = mode === "best" ? b.bestLapMs : b.totalTimeMs;
+        if (aValue === null) return 1;
+        if (bValue === null) return -1;
+        return aValue - bValue || a.team.localeCompare(b.team);
+      });
+      $("leaderboard").innerHTML = sorted.length ? sorted.map((row, index) =>
+        `<tr><td class="rank">${String(index + 1).padStart(2, "0")}</td><td>${escapeHtml(row.team)}</td><td>${row.lapCount}</td><td>${formatTime(row.bestLapMs)}</td><td>${formatTime(row.totalTimeMs)}</td></tr>`
+      ).join("") : '<tr><td colspan="5">No recorded laps yet.</td></tr>';
+    }
+
+    function renderHistory(runs) {
+      const visible = runs.filter((run) => run.status !== "reset").slice(0, 12);
+      $("history").innerHTML = visible.length ? visible.map((run) =>
+        `<div class="run"><div><strong>${escapeHtml(run.team)}${run.simulated ? ' <span class="badge">TEST DATA</span>' : ""}</strong><small>Run #${run.id} · ${escapeHtml(run.status)} · ${run.lapCount}/${run.targetLaps} laps</small></div><div class="right">${formatTime(run.bestLapMs)}<small>best · ${formatTime(run.totalTimeMs)} total</small></div></div>`
+      ).join("") : '<div class="sub">No runs yet.</div>';
+    }
+
+    function exportCsv() {
+      if (!state) return;
+      const rows = [["run_id", "team", "status", "target_laps", "lap_count", "seq", "esp32_ms", "lap_ms", "simulated"]];
+      for (const run of state.runs) {
+        for (const lap of run.laps) {
+          rows.push([run.id, run.team, run.status, run.targetLaps, run.lapCount,
+            lap.seq, lap.t, lap.lapMs ?? "", lap.simulated ? "true" : "false"]);
+        }
+      }
+      const csv = rows.map((row) => row.map((field) =>
+        `"${String(field).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      link.download = "robodash-results.csv";
+      link.click();
+      URL.revokeObjectURL(link.href);
+    }
+
+    $("login").addEventListener("click", () => {
+      if (!$("admin-password").value) return setMessage($("login-message"), "Enter the admin password.", true);
+      send({ type: "admin_auth", password: $("admin-password").value });
+    });
+    $("admin-password").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") $("login").click();
+    });
+    $("apply-setup").addEventListener("click", () => {
+      send({ type: "setup", team: teamSelect.value, laps: Number($("target-laps").value) });
+    });
+    $("start").addEventListener("click", () => send({ type: "start" }));
+    $("stop").addEventListener("click", () => send({ type: "stop" }));
+    $("reset").addEventListener("click", () => {
+      if (confirm("Reset this team's current run? The run will be hidden from the leaderboard.")) send({ type: "reset" });
+    });
+    $("undo").addEventListener("click", () => send({ type: "undo" }));
+    $("simulate").addEventListener("click", () => send({ type: "simulate" }));
+    $("export").addEventListener("click", exportCsv);
+    $("sort-mode").addEventListener("change", () => { if (state) renderLeaderboard(state.leaderboard || []); });
+    connect();
+  </script>
+</body>
+</html>

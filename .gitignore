@@ -1,0 +1,5 @@
+firmware/include/config.h
+firmware/.pio/
+worker/.dev.vars
+worker/node_modules/
+worker/.wrangler/

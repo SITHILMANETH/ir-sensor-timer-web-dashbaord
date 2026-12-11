@@ -6,14 +6,35 @@
 
 #include "config.h"
 
-#ifndef SENSOR_PIN
-#define SENSOR_PIN 4
+#ifndef SENSOR_A1_START_PIN
+#define SENSOR_A1_START_PIN 0
+#endif
+#ifndef SENSOR_A1_FINISH_PIN
+#define SENSOR_A1_FINISH_PIN 1
+#endif
+#ifndef SENSOR_A2_START_PIN
+#define SENSOR_A2_START_PIN 3
+#endif
+#ifndef SENSOR_A2_FINISH_PIN
+#define SENSOR_A2_FINISH_PIN 4
+#endif
+#ifndef SENSOR_B1_START_PIN
+#define SENSOR_B1_START_PIN 5
+#endif
+#ifndef SENSOR_B1_FINISH_PIN
+#define SENSOR_B1_FINISH_PIN 6
+#endif
+#ifndef SENSOR_C1_START_PIN
+#define SENSOR_C1_START_PIN 7
+#endif
+#ifndef SENSOR_C1_FINISH_PIN
+#define SENSOR_C1_FINISH_PIN 10
 #endif
 #ifndef SENSOR_ACTIVE_LEVEL
 #define SENSOR_ACTIVE_LEVEL LOW
 #endif
-#ifndef MIN_LAP_MS
-#define MIN_LAP_MS 1000UL
+#ifndef SENSOR_DEBOUNCE_MS
+#define SENSOR_DEBOUNCE_MS 100UL
 #endif
 #ifndef LED_PIN
 #define LED_PIN -1
@@ -23,47 +44,70 @@
 #endif
 
 namespace {
-constexpr uint8_t ISR_QUEUE_SIZE = 8;
+constexpr uint8_t SENSOR_COUNT = 8;
+constexpr uint8_t ISR_QUEUE_SIZE = 16;
 constexpr uint8_t EVENT_QUEUE_SIZE = 32;
 constexpr uint32_t WIFI_RETRY_MS = 10000;
 constexpr uint32_t EVENT_RETRY_MS = 1000;
 
-volatile uint32_t crossingMicros[ISR_QUEUE_SIZE];
-volatile uint8_t crossingHead = 0;
-volatile uint8_t crossingTail = 0;
-volatile uint32_t interruptOverflowCount = 0;
+struct SensorInterrupt {
+  uint32_t timestamp;
+  uint8_t lane;
+  uint8_t sensor;
+};
 
 struct LapEvent {
   uint32_t seq;
   uint64_t t;
   uint32_t lastSentAt;
+  uint8_t lane;
+  uint8_t sensor;
 };
 
+volatile SensorInterrupt crossingQueue[ISR_QUEUE_SIZE];
+volatile uint8_t crossingHead = 0;
+volatile uint8_t crossingTail = 0;
+volatile uint32_t interruptOverflowCount = 0;
 LapEvent events[EVENT_QUEUE_SIZE];
 uint8_t eventHead = 0;
 uint8_t eventCount = 0;
 uint32_t nextSeq = 0;
-uint32_t lastAcceptedMicros = 0;
+uint32_t lastAcceptedMicros[SENSOR_COUNT] = {};
+bool hasAcceptedCrossing[SENSOR_COUNT] = {};
 uint64_t microsEpoch = 0;
-bool hasAcceptedCrossing = false;
+uint32_t lastObservedMicros = 0;
+bool hasObservedMicros = false;
 char bootId[17] = {};
 bool socketStarted = false;
 bool socketConnected = false;
 bool tlsConfigErrorLogged = false;
 uint32_t lastWiFiAttempt = 0;
-uint32_t crossingLedUntil = 0;
 Preferences preferences;
 WebSocketsClient webSocket;
 
-void IRAM_ATTR onCrossing() {
+void IRAM_ATTR enqueueSensorInterrupt(uint8_t lane, uint8_t sensor) {
   const uint8_t next = static_cast<uint8_t>((crossingHead + 1U) % ISR_QUEUE_SIZE);
   if (next != crossingTail) {
-    crossingMicros[crossingHead] = micros();
+    crossingQueue[crossingHead].timestamp = micros();
+    crossingQueue[crossingHead].lane = lane;
+    crossingQueue[crossingHead].sensor = sensor;
     crossingHead = next;
   } else {
     ++interruptOverflowCount;
   }
 }
+
+#define DEFINE_SENSOR_ISR(name, lane, sensor) \
+  void IRAM_ATTR name() { enqueueSensorInterrupt(lane, sensor); }
+
+DEFINE_SENSOR_ISR(onA1Start, 1, 0)
+DEFINE_SENSOR_ISR(onA1Finish, 1, 1)
+DEFINE_SENSOR_ISR(onA2Start, 2, 0)
+DEFINE_SENSOR_ISR(onA2Finish, 2, 1)
+DEFINE_SENSOR_ISR(onB1Start, 3, 0)
+DEFINE_SENSOR_ISR(onB1Finish, 3, 1)
+DEFINE_SENSOR_ISR(onC1Start, 4, 0)
+DEFINE_SENSOR_ISR(onC1Finish, 4, 1)
 
 void setLed(bool on) {
   if (LED_PIN < 0) return;
@@ -109,38 +153,38 @@ void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
   }
 }
 
-void enqueueCrossing(uint32_t timestampMicros) {
-  if (hasAcceptedCrossing &&
-      static_cast<uint32_t>(timestampMicros - lastAcceptedMicros) < MIN_LAP_MS * 1000UL) {
+void enqueueCrossing(uint32_t timestampMicros, uint8_t lane, uint8_t sensor) {
+  if (hasObservedMicros && timestampMicros < lastObservedMicros) {
+    microsEpoch += (1ULL << 32);
+  }
+  lastObservedMicros = timestampMicros;
+  hasObservedMicros = true;
+
+  const uint8_t sensorIndex = static_cast<uint8_t>((lane - 1U) * 2U + sensor);
+  if (hasAcceptedCrossing[sensorIndex] &&
+      static_cast<uint32_t>(timestampMicros - lastAcceptedMicros[sensorIndex]) <
+          SENSOR_DEBOUNCE_MS * 1000UL) {
+    return;
+  }
+  if (eventCount == EVENT_QUEUE_SIZE) {
+    Serial.println("ERROR: event ring full; sensor event dropped");
     return;
   }
 
-  if (hasAcceptedCrossing && timestampMicros < lastAcceptedMicros) {
-    microsEpoch += (1ULL << 32);
-  }
   const uint64_t eventTimeMs = (microsEpoch + timestampMicros) / 1000ULL;
-  lastAcceptedMicros = timestampMicros;
-  hasAcceptedCrossing = true;
+  lastAcceptedMicros[sensorIndex] = timestampMicros;
+  hasAcceptedCrossing[sensorIndex] = true;
 
   const uint32_t seq = ++nextSeq;
   preferences.putUInt("seq", nextSeq);
-
-  Serial.printf(
-      "{\"gate\":1,\"seq\":%lu,\"t\":%llu,\"team\":\"%s\",\"boot\":\"%s\"}\n",
-      static_cast<unsigned long>(seq),
-      static_cast<unsigned long long>(eventTimeMs),
-      TEAM_ID,
-      bootId);
-
-  if (eventCount == EVENT_QUEUE_SIZE) {
-    Serial.println("ERROR: event ring full; crossing dropped");
-    return;
-  }
-
   const uint8_t index = static_cast<uint8_t>((eventHead + eventCount) % EVENT_QUEUE_SIZE);
-  events[index] = {seq, eventTimeMs, 0};
+  events[index] = {seq, eventTimeMs, 0, lane, sensor};
   ++eventCount;
-  crossingLedUntil = millis() + 180U;
+
+  Serial.printf("{\"gate\":%u,\"seq\":%lu,\"t\":%llu,\"sensor\":\"%s\",\"team\":\"%s\",\"boot\":\"%s\"}\n",
+                lane, static_cast<unsigned long>(seq),
+                static_cast<unsigned long long>(eventTimeMs),
+                sensor == 0 ? "start" : "finish", TEAM_ID, bootId);
 }
 
 void drainCrossingInterrupts() {
@@ -150,7 +194,7 @@ void drainCrossingInterrupts() {
   interruptOverflowCount = 0;
   interrupts();
   if (dropped > 0) {
-    Serial.printf("ERROR: ISR timestamp queue overflow; %lu crossing(s) lost\n",
+    Serial.printf("ERROR: ISR queue overflow; %lu sensor event(s) lost\n",
                   static_cast<unsigned long>(dropped));
   }
 
@@ -160,10 +204,12 @@ void drainCrossingInterrupts() {
       interrupts();
       break;
     }
-    const uint32_t timestamp = crossingMicros[crossingTail];
+    const uint32_t timestamp = crossingQueue[crossingTail].timestamp;
+    const uint8_t lane = crossingQueue[crossingTail].lane;
+    const uint8_t sensor = crossingQueue[crossingTail].sensor;
     crossingTail = static_cast<uint8_t>((crossingTail + 1U) % ISR_QUEUE_SIZE);
     interrupts();
-    enqueueCrossing(timestamp);
+    enqueueCrossing(timestamp, lane, sensor);
   }
 }
 
@@ -174,19 +220,18 @@ void sendPendingEvents() {
   for (uint8_t offset = 0; offset < eventCount; ++offset) {
     const uint8_t index = static_cast<uint8_t>((eventHead + offset) % EVENT_QUEUE_SIZE);
     LapEvent &event = events[index];
-    if (event.lastSentAt != 0 && static_cast<uint32_t>(now - event.lastSentAt) < EVENT_RETRY_MS) {
+    if (event.lastSentAt != 0 &&
+        static_cast<uint32_t>(now - event.lastSentAt) < EVENT_RETRY_MS) {
       continue;
     }
 
     char json[192];
     const int length = snprintf(
-        json,
-        sizeof(json),
-        "{\"gate\":1,\"seq\":%lu,\"t\":%llu,\"team\":\"%s\",\"boot\":\"%s\"}",
-        static_cast<unsigned long>(event.seq),
+        json, sizeof(json),
+        "{\"gate\":%u,\"seq\":%lu,\"t\":%llu,\"sensor\":\"%s\",\"team\":\"%s\",\"boot\":\"%s\"}",
+        event.lane, static_cast<unsigned long>(event.seq),
         static_cast<unsigned long long>(event.t),
-        TEAM_ID,
-        bootId);
+        event.sensor == 0 ? "start" : "finish", TEAM_ID, bootId);
     if (length > 0 && static_cast<size_t>(length) < sizeof(json) &&
         webSocket.sendTXT(json, static_cast<size_t>(length))) {
       event.lastSentAt = now == 0 ? 1 : now;
@@ -196,14 +241,13 @@ void sendPendingEvents() {
 
 void updateLed() {
   if (LED_PIN < 0) return;
-  const uint32_t now = millis();
   if (socketConnected) {
-    setLed(static_cast<int32_t>(crossingLedUntil - now) > 0 || eventCount > 0);
+    setLed(eventCount > 0);
     return;
   }
 
   const uint32_t period = WiFi.status() == WL_CONNECTED ? 1000U : 200U;
-  setLed((now % period) < (period / 2U));
+  setLed((millis() % period) < (period / 2U));
 }
 
 void startSocket() {
@@ -227,24 +271,21 @@ void startSocket() {
   Serial.println("Starting verified WSS connection");
 }
 
-void handleSerialTest() {
-  static char input[24];
-  static uint8_t length = 0;
-  while (Serial.available()) {
-    const char ch = static_cast<char>(Serial.read());
-    if (ch == '\r') continue;
-    if (ch == '\n') {
-      input[length] = '\0';
-      if (strcmp(input, "test") == 0 || strcmp(input, "t") == 0) {
-        enqueueCrossing(micros());
-        Serial.println("Test crossing queued");
-      }
-      length = 0;
-    } else if (length + 1U < sizeof(input)) {
-      input[length++] = ch;
-    } else {
-      length = 0;
-    }
+void attachSensors() {
+  const uint8_t pins[SENSOR_COUNT] = {
+      SENSOR_A1_START_PIN, SENSOR_A1_FINISH_PIN,
+      SENSOR_A2_START_PIN, SENSOR_A2_FINISH_PIN,
+      SENSOR_B1_START_PIN, SENSOR_B1_FINISH_PIN,
+      SENSOR_C1_START_PIN, SENSOR_C1_FINISH_PIN,
+  };
+  void (*handlers[SENSOR_COUNT])() = {
+      onA1Start, onA1Finish, onA2Start, onA2Finish,
+      onB1Start, onB1Finish, onC1Start, onC1Finish,
+  };
+  for (uint8_t i = 0; i < SENSOR_COUNT; ++i) {
+    pinMode(pins[i], INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(pins[i]), handlers[i],
+                    SENSOR_ACTIVE_LEVEL == LOW ? FALLING : RISING);
   }
 }
 }  // namespace
@@ -253,7 +294,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
 
-  pinMode(SENSOR_PIN, INPUT_PULLUP);
+  attachSensors();
   if (LED_PIN >= 0) {
     pinMode(LED_PIN, OUTPUT);
     setLed(false);
@@ -261,23 +302,18 @@ void setup() {
 
   preferences.begin("robodash", false);
   nextSeq = preferences.getUInt("seq", 0);
-  uint32_t randomA = esp_random();
-  uint32_t randomB = esp_random();
+  const uint32_t randomA = esp_random();
+  const uint32_t randomB = esp_random();
   snprintf(bootId, sizeof(bootId), "%08lx%08lx",
            static_cast<unsigned long>(randomA),
            static_cast<unsigned long>(randomB));
-
-  attachInterrupt(
-      digitalPinToInterrupt(SENSOR_PIN),
-      onCrossing,
-      SENSOR_ACTIVE_LEVEL == LOW ? FALLING : RISING);
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   lastWiFiAttempt = millis();
-  Serial.printf("RoboDash gate ready; boot=%s, min-lap=%lu ms\n",
-                bootId, static_cast<unsigned long>(MIN_LAP_MS));
+  Serial.printf("RoboDash 4-lane sprint timer ready; boot=%s, debounce=%lu ms\n",
+                bootId, static_cast<unsigned long>(SENSOR_DEBOUNCE_MS));
 }
 
 void loop() {
@@ -293,7 +329,6 @@ void loop() {
   if (socketStarted) webSocket.loop();
 
   drainCrossingInterrupts();
-  handleSerialTest();
   sendPendingEvents();
   updateLed();
   delay(2);

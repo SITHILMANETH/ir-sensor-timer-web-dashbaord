@@ -8,10 +8,18 @@
 #define DEVICE_ID "gate-1"
 #define TEAM_ID "T01"
 
-// Fixed start/finish gate defaults. Match these to your board and sensor.
-#define SENSOR_PIN 4
+// Four independent sprint timers: two sensors per lane.
+// Choose GPIOs exposed by your board. Avoid strap, flash and USB pins.
+#define SENSOR_A1_START_PIN 0
+#define SENSOR_A1_FINISH_PIN 1
+#define SENSOR_A2_START_PIN 3
+#define SENSOR_A2_FINISH_PIN 4
+#define SENSOR_B1_START_PIN 5
+#define SENSOR_B1_FINISH_PIN 6
+#define SENSOR_C1_START_PIN 7
+#define SENSOR_C1_FINISH_PIN 10
 #define SENSOR_ACTIVE_LEVEL LOW
-#define MIN_LAP_MS 1000UL
+#define SENSOR_DEBOUNCE_MS 100UL
 
 // Typical ESP32-C3 SuperMini onboard LED is GPIO8 active LOW. Verify your
 // board; set LED_PIN to -1 to disable it.

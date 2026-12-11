@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import DASHBOARD from "./dashboard.html";
 
+const ARENA_LANES = {
+  A: ["A1", "A2"],
+  B: ["B1"],
+  C: ["C1"],
+};
 const DEFAULT_TEAM = "T01";
 const MAX_TEAM_LENGTH = 32;
 
@@ -38,7 +43,9 @@ export default {
         return new Response("Unauthorized", { status: 401 });
       }
       const device = url.searchParams.get("device") || "";
-      if (!/^[A-Za-z0-9_-]{1,32}$/.test(device)) return new Response("Invalid device ID", { status: 400 });
+      if (!/^[A-Za-z0-9_-]{1,32}$/.test(device)) {
+        return new Response("Invalid device ID", { status: 400 });
+      }
     }
 
     const id = env.RACE_DO.idFromName("robodash-main");
@@ -57,6 +64,10 @@ function constantTimeEqual(a, b) {
   return difference === 0;
 }
 
+function validArena(arena) {
+  return Object.prototype.hasOwnProperty.call(ARENA_LANES, arena);
+}
+
 export class RaceDurableObject extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -71,7 +82,7 @@ export class RaceDurableObject extends DurableObject {
       CREATE TABLE IF NOT EXISTS runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         team TEXT NOT NULL,
-        target_laps INTEGER NOT NULL,
+        target_laps INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL,
         started_at INTEGER NOT NULL,
         stopped_at INTEGER
@@ -90,14 +101,30 @@ export class RaceDurableObject extends DurableObject {
         undone INTEGER NOT NULL DEFAULT 0,
         UNIQUE(device_id, boot, seq)
       );
-      CREATE INDEX IF NOT EXISTS crossings_run_idx
-        ON crossings(run_id, undone, received_at);
     `);
-    this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('active_team', ?)", DEFAULT_TEAM);
-    this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('target_laps', '5')");
-    this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('active_run', '')");
+
+    this.addColumnIfMissing("runs", "arena", "TEXT NOT NULL DEFAULT 'A'");
+    this.addColumnIfMissing("runs", "lane", "TEXT NOT NULL DEFAULT 'A1'");
+    this.addColumnIfMissing("runs", "start_t", "INTEGER");
+    this.addColumnIfMissing("runs", "start_boot", "TEXT");
+    this.addColumnIfMissing("runs", "result_ms", "INTEGER");
+    this.addColumnIfMissing("crossings", "sensor", "TEXT NOT NULL DEFAULT 'start'");
+    this.addColumnIfMissing("crossings", "lane", "TEXT NOT NULL DEFAULT 'A1'");
+
+    this.sql.exec("CREATE INDEX IF NOT EXISTS crossings_run_idx ON crossings(run_id, undone, received_at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS runs_arena_status_idx ON runs(arena, status, id)");
+    this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('queue_A', '[]')");
+    this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('queue_B', '[]')");
+    this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('queue_C', '[]')");
     this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('sim_seq', '0')");
     this.sql.exec("INSERT OR IGNORE INTO settings(key, value) VALUES ('sim_clock', '0')");
+  }
+
+  addColumnIfMissing(table, column, definition) {
+    const columns = this.sql.exec(`PRAGMA table_info(${table})`).toArray();
+    if (!columns.some((item) => item.name === column)) {
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   async fetch(request) {
@@ -167,15 +194,17 @@ export class RaceDurableObject extends DurableObject {
   }
 
   handleDeviceMessage(ws, attachment, data) {
-    if (!Number.isInteger(data.gate) || data.gate !== 1 ||
+    if (!Number.isInteger(data.gate) || data.gate < 1 || data.gate > 4 ||
         !Number.isInteger(data.seq) || data.seq < 1 ||
         !Number.isSafeInteger(data.t) || data.t < 0 ||
         typeof data.boot !== "string" || !/^[a-fA-F0-9-]{1,40}$/.test(data.boot) ||
+        !["start", "finish"].includes(data.sensor) ||
         typeof data.team !== "string" || data.team.length > MAX_TEAM_LENGTH) {
-      this.sendJson(ws, { type: "error", message: "Invalid crossing event" });
+      this.sendJson(ws, { type: "error", message: "Invalid sensor event" });
       return;
     }
 
+    const lane = ["", "A1", "A2", "B1", "C1"][data.gate];
     const duplicate = this.sql.exec(
       "SELECT seq FROM crossings WHERE device_id = ? AND boot = ? AND seq = ? LIMIT 1",
       attachment.deviceId, data.boot, data.seq,
@@ -185,120 +214,118 @@ export class RaceDurableObject extends DurableObject {
       return;
     }
 
-    const runId = this.getSetting("active_run");
-    const activeRun = runId ? this.sql.exec(
-      "SELECT id, team, target_laps, status FROM runs WHERE id = ? LIMIT 1",
-      Number(runId),
-    ).toArray()[0] : null;
     const timestamp = Date.now();
-    const team = activeRun?.team || this.getSetting("active_team") || DEFAULT_TEAM;
+    const activeRun = this.sql.exec(
+      "SELECT id, team, start_t AS startT, start_boot AS startBoot, status FROM runs WHERE lane = ? AND status IN ('running', 'timing') ORDER BY id DESC LIMIT 1",
+      lane,
+    ).toArray()[0];
+    let runId = null;
+    let accepted = false;
+    let completed = false;
+
+    if (activeRun && data.sensor === "start" &&
+        (activeRun.status === "running" || activeRun.startBoot !== data.boot)) {
+      this.sql.exec(
+        "UPDATE runs SET status = 'timing', start_t = ?, start_boot = ?, stopped_at = NULL WHERE id = ?",
+        data.t, data.boot, activeRun.id,
+      );
+      runId = activeRun.id;
+      accepted = true;
+    } else if (activeRun && data.sensor === "finish" && activeRun.status === "timing" &&
+               activeRun.startBoot === data.boot && data.t >= activeRun.startT) {
+      const resultMs = data.t - activeRun.startT;
+      this.sql.exec(
+        "UPDATE runs SET status = 'completed', result_ms = ?, stopped_at = ? WHERE id = ?",
+        resultMs, timestamp, activeRun.id,
+      );
+      runId = activeRun.id;
+      accepted = true;
+      completed = true;
+    } else if (activeRun && activeRun.status === "timing" &&
+               activeRun.startBoot !== data.boot) {
+      this.sql.exec(
+        "UPDATE runs SET status = 'running', start_t = NULL, start_boot = NULL WHERE id = ?",
+        activeRun.id,
+      );
+    }
 
     this.sql.exec(
       `INSERT INTO crossings
-        (device_id, boot, seq, t, gate, team, run_id, received_at, simulated, undone)
-       VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, 0)`,
-      attachment.deviceId, data.boot, data.seq, data.t, team,
-      activeRun?.status === "running" ? activeRun.id : null, timestamp,
+        (device_id, boot, seq, t, gate, team, run_id, received_at, simulated, undone, sensor, lane)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+      attachment.deviceId, data.boot, data.seq, data.t, data.gate,
+      activeRun?.team || data.team, runId, timestamp, data.sensor, lane,
     );
     this.sendJson(ws, {
       type: "ack",
       boot: data.boot,
       seq: data.seq,
-      accepted: activeRun?.status === "running",
+      accepted,
+      completed,
     });
-    if (activeRun?.status === "running") {
-      this.finishIfComplete(activeRun.id);
-      this.broadcastSnapshot();
-    }
+    this.broadcastSnapshot();
   }
 
   handleAdminCommand(ws, data) {
     switch (data.type) {
-      case "setup": {
-        const team = String(data.team || "");
-        if (!/^[A-Za-z0-9_-]{1,32}$/.test(team)) return this.commandError(ws, "Invalid team ID");
-        if (this.getSetting("active_run")) return this.commandError(ws, "Stop or finish the run before changing teams");
-        const target = Number(data.laps);
-        if (!Number.isInteger(target) || target < 1 || target > 999) {
-          return this.commandError(ws, "Laps required must be from 1 to 999");
+      case "queue_set": {
+        const arena = String(data.arena || "");
+        if (!validArena(arena)) return this.commandError(ws, "Choose Arena A, B, or C");
+        if (!Array.isArray(data.teams) || data.teams.length > 300 ||
+            data.teams.some((team) => typeof team !== "string" ||
+              !new RegExp(`^[A-Za-z0-9_-]{1,${MAX_TEAM_LENGTH}}$`).test(team)) ||
+            new Set(data.teams).size !== data.teams.length) {
+          return this.commandError(ws, "Enter unique team IDs using letters, numbers, _ or -");
         }
-        this.setSetting("active_team", team);
-        this.setSetting("target_laps", String(target));
-        break;
-      }
-      case "start": {
-        if (this.getSetting("active_run")) return this.commandError(ws, "A run is already active");
-        const team = this.getSetting("active_team") || DEFAULT_TEAM;
-        const target = Number(this.getSetting("target_laps") || "5");
-        this.sql.exec(
-          "INSERT INTO runs(team, target_laps, status, started_at) VALUES (?, ?, 'running', ?)",
-          team, target, Date.now(),
-        );
-        const createdRun = this.sql.exec("SELECT id FROM runs ORDER BY id DESC LIMIT 1").toArray()[0];
-        this.setSetting("active_run", String(createdRun.id));
-        break;
-      }
-      case "stop": {
-        const runId = this.getSetting("active_run");
-        if (!runId) return this.commandError(ws, "There is no active run");
-        this.sql.exec("UPDATE runs SET status = 'stopped', stopped_at = ? WHERE id = ? AND status = 'running'",
-          Date.now(), Number(runId));
-        this.setSetting("active_run", "");
-        break;
-      }
-      case "reset": {
-        let runId = this.getSetting("active_run");
-        if (!runId) {
-          runId = this.sql.exec(
-            "SELECT id FROM runs WHERE team = ? AND status != 'reset' ORDER BY id DESC LIMIT 1",
-            this.getSetting("active_team") || DEFAULT_TEAM,
-          ).toArray()[0]?.id;
+        const activeTeams = this.sql.exec(
+          "SELECT team FROM runs WHERE arena = ? AND status IN ('running', 'timing')",
+          arena,
+        ).toArray().map((row) => row.team);
+        if (data.teams.some((team) => activeTeams.includes(team))) {
+          return this.commandError(ws, "A team cannot be queued while it is already racing in this arena");
         }
-        if (!runId) return this.commandError(ws, "There is no run to reset");
-        this.sql.exec("UPDATE runs SET status = 'reset', stopped_at = ? WHERE id = ?",
-          Date.now(), Number(runId));
-        this.setSetting("active_run", "");
+        this.setSetting(`queue_${arena}`, JSON.stringify(data.teams));
         break;
       }
-      case "undo": {
-        let runId = this.getSetting("active_run");
-        if (!runId) {
-          runId = this.sql.exec(
-            "SELECT id FROM runs WHERE team = ? AND status != 'reset' ORDER BY id DESC LIMIT 1",
-            this.getSetting("active_team") || DEFAULT_TEAM,
-          ).toArray()[0]?.id;
-        }
-        if (!runId) return this.commandError(ws, "There is no lap to undo");
-        const lastRows = this.sql.exec(
-          "SELECT id, boot, t, received_at AS receivedAt FROM crossings WHERE run_id = ? AND undone = 0 ORDER BY received_at, id",
-          Number(runId),
+      case "start_next": {
+        const arena = String(data.arena || "");
+        if (!validArena(arena)) return this.commandError(ws, "Choose Arena A, B, or C");
+        const activeRuns = this.sql.exec(
+          "SELECT lane FROM runs WHERE arena = ? AND status IN ('running', 'timing')",
+          arena,
         ).toArray();
-        const latestBoot = lastRows.reduce((latest, row) =>
-          !latest || row.receivedAt > latest.receivedAt ? row : latest, null)?.boot;
-        const last = lastRows
-          .filter((row) => row.boot === latestBoot)
-          .sort((a, b) => b.t - a.t || b.id - a.id)[0];
-        if (!last) return this.commandError(ws, "There is no lap to undo");
-        this.sql.exec("UPDATE crossings SET undone = 1 WHERE id = ?", last.id);
-        const run = this.sql.exec(
-          "SELECT team, target_laps AS targetLaps, status FROM runs WHERE id = ?",
-          Number(runId),
-        ).toArray()[0];
-        if (run?.status === "completed") {
-          const count = this.sql.exec(
-            "SELECT COUNT(*) AS count FROM crossings WHERE run_id = ? AND undone = 0",
-            Number(runId),
-          ).toArray()[0].count;
-          if (count < run.targetLaps && !this.getSetting("active_run")) {
-            this.sql.exec("UPDATE runs SET status = 'running', stopped_at = NULL WHERE id = ?", Number(runId));
-            this.setSetting("active_run", String(runId));
-            this.setSetting("active_team", run.team);
-          }
+        const occupied = new Set(activeRuns.map((row) => row.lane));
+        const freeLanes = ARENA_LANES[arena].filter((lane) => !occupied.has(lane));
+        const queue = this.getQueue(arena);
+        if (freeLanes.length === 0) return this.commandError(ws, "All lanes in this arena are occupied");
+        if (queue.length === 0) return this.commandError(ws, "Add teams to the arena queue first");
+        const now = Date.now();
+        let started = 0;
+        for (const lane of freeLanes) {
+          const team = queue.shift();
+          if (!team) break;
+          this.sql.exec(
+            "INSERT INTO runs(team, target_laps, status, started_at, arena, lane) VALUES (?, 1, 'running', ?, ?, ?)",
+            team, now, arena, lane,
+          );
+          started += 1;
         }
+        this.setSetting(`queue_${arena}`, JSON.stringify(queue));
+        this.sendJson(ws, { type: "notice", message: `Started ${started} sprint${started === 1 ? "" : "s"} in Arena ${arena}` });
+        break;
+      }
+      case "stop_arena": {
+        const arena = String(data.arena || "");
+        if (!validArena(arena)) return this.commandError(ws, "Choose Arena A, B, or C");
+        const result = this.sql.exec(
+          "UPDATE runs SET status = 'stopped', stopped_at = ? WHERE arena = ? AND status IN ('running', 'timing')",
+          Date.now(), arena,
+        );
+        if (result.rowsWritten === 0) return this.commandError(ws, `Arena ${arena} has no active sprints`);
         break;
       }
       case "simulate": {
-        this.simulateCrossing(ws);
+        this.simulateCrossing(ws, data);
         return;
       }
       default:
@@ -307,39 +334,43 @@ export class RaceDurableObject extends DurableObject {
     this.broadcastSnapshot();
   }
 
-  simulateCrossing(ws) {
-    const runId = this.getSetting("active_run");
-    if (!runId) return this.commandError(ws, "Start a run before simulating a crossing");
-    const run = this.sql.exec("SELECT id, team, target_laps, status FROM runs WHERE id = ?",
-      Number(runId)).toArray()[0];
-    if (!run || run.status !== "running") return this.commandError(ws, "No active run");
+  simulateCrossing(ws, data) {
+    const arena = String(data.arena || "");
+    if (!validArena(arena)) return this.commandError(ws, "Choose Arena A, B, or C");
+    const run = this.sql.exec(
+      "SELECT id, team, status, lane FROM runs WHERE arena = ? AND status IN ('running', 'timing') ORDER BY lane LIMIT 1",
+      arena,
+    ).toArray()[0];
+    if (!run) return this.commandError(ws, "Start a sprint before simulating");
+    const lane = run.lane;
 
     const seq = Number(this.getSetting("sim_seq") || "0") + 1;
-    const t = Number(this.getSetting("sim_clock") || "0") + 1200;
+    const clock = Number(this.getSetting("sim_clock") || "0") + 1200;
     this.setSetting("sim_seq", String(seq));
-    this.setSetting("sim_clock", String(t));
-    this.sql.exec(
-      `INSERT INTO crossings
-        (device_id, boot, seq, t, gate, team, run_id, received_at, simulated, undone)
-       VALUES ('browser-test', 'synthetic', ?, ?, 1, ?, ?, ?, 1, 0)`,
-      seq, t, run.team, run.id, Date.now(),
-    );
-    this.finishIfComplete(run.id);
-    this.sendJson(ws, { type: "notice", message: "Simulated crossing recorded (not an ESP32 timing result)" });
+    this.setSetting("sim_clock", String(clock));
+    if (run.status === "running") {
+      this.sql.exec("UPDATE runs SET status = 'timing', start_t = ?, start_boot = 'synthetic' WHERE id = ?", clock, run.id);
+      this.insertSimulatedCrossing(run, lane, seq, clock, "start");
+    } else {
+      this.sql.exec("UPDATE runs SET status = 'completed', result_ms = 1200, stopped_at = ? WHERE id = ?", Date.now(), run.id);
+      this.insertSimulatedCrossing(run, lane, seq, clock, "finish");
+    }
+    this.sendJson(ws, { type: "notice", message: "Simulated sensor event recorded; result excluded from standings" });
     this.broadcastSnapshot();
   }
 
-  finishIfComplete(runId) {
-    const run = this.sql.exec("SELECT id, target_laps, status FROM runs WHERE id = ?", runId).toArray()[0];
-    if (!run || run.status !== "running") return;
-    const count = this.sql.exec(
-      "SELECT COUNT(*) AS count FROM crossings WHERE run_id = ? AND undone = 0",
-      runId,
-    ).toArray()[0].count;
-    if (count >= run.target_laps) {
-      this.sql.exec("UPDATE runs SET status = 'completed', stopped_at = ? WHERE id = ?", Date.now(), runId);
-      this.setSetting("active_run", "");
-    }
+  insertSimulatedCrossing(run, lane, seq, clock, sensor) {
+    this.sql.exec(
+      `INSERT INTO crossings
+        (device_id, boot, seq, t, gate, team, run_id, received_at, simulated, undone, sensor, lane)
+       VALUES ('browser-test', 'synthetic', ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`,
+      seq, clock, ["", "A1", "A2", "B1", "C1"].indexOf(lane),
+      run.team, run.id, Date.now(), sensor, lane,
+    );
+  }
+
+  getQueue(arena) {
+    return JSON.parse(this.getSetting(`queue_${arena}`) || "[]");
   }
 
   sendSnapshot(ws) {
@@ -358,76 +389,57 @@ export class RaceDurableObject extends DurableObject {
   }
 
   snapshot() {
-    const settings = {
-      activeTeam: this.getSetting("active_team") || DEFAULT_TEAM,
-      targetLaps: Number(this.getSetting("target_laps") || "5"),
-      activeRunId: Number(this.getSetting("active_run") || 0) || null,
-    };
     const runs = this.sql.exec(
-      "SELECT id, team, target_laps AS targetLaps, status, started_at AS startedAt, stopped_at AS stoppedAt FROM runs ORDER BY id DESC",
+      `SELECT id, team, target_laps AS targetLaps, status,
+              started_at AS startedAt, stopped_at AS stoppedAt,
+              arena, lane, start_t AS startT, start_boot AS startBoot,
+              result_ms AS resultMs
+       FROM runs ORDER BY id DESC LIMIT 300`,
     ).toArray().map((run) => {
-      const rows = this.sql.exec(
-        `SELECT id, boot, seq, t, received_at AS receivedAt, simulated
+      const events = this.sql.exec(
+        `SELECT id, boot, seq, t, received_at AS receivedAt,
+                sensor, lane, simulated
          FROM crossings WHERE run_id = ? AND undone = 0 ORDER BY received_at, id`,
         run.id,
       ).toArray();
-      const bootOrder = new Map();
-      for (const row of rows) {
-        if (!bootOrder.has(row.boot)) bootOrder.set(row.boot, []);
-        bootOrder.get(row.boot).push(row);
-      }
-      const laps = [];
-      for (const [boot, bootRows] of bootOrder) {
-        bootRows.sort((a, b) => a.t - b.t || a.receivedAt - b.receivedAt || a.id - b.id);
-        let previous = null;
-        for (const row of bootRows) {
-          const lapMs = previous !== null && row.t >= previous ? row.t - previous : null;
-          laps.push({
-            id: row.id,
-            seq: row.seq,
-            t: row.t,
-            boot,
-            lapMs,
-            simulated: Boolean(row.simulated),
-          });
-          previous = row.t;
-        }
-      }
-      const measured = laps.filter((lap) => lap.lapMs !== null);
       return {
         ...run,
-        lapCount: laps.length,
-        simulated: laps.some((lap) => lap.simulated),
-        bestLapMs: measured.length ? Math.min(...measured.map((lap) => lap.lapMs)) : null,
-        totalTimeMs: measured.reduce((sum, lap) => sum + lap.lapMs, 0),
-        laps,
+        simulated: events.some((event) => Boolean(event.simulated)),
+        events: events.map((event) => ({ ...event, simulated: Boolean(event.simulated) })),
       };
     });
-    const activeRun = settings.activeRunId
-      ? runs.find((run) => run.id === settings.activeRunId) || null
-      : null;
+
+    const arenas = {};
+    for (const [arena, lanes] of Object.entries(ARENA_LANES)) {
+      const arenaRuns = runs.filter((run) => run.arena === arena);
+      const latestCompleted = arenaRuns.find((run) => run.status === "completed");
+      arenas[arena] = {
+        lanes: lanes.map((lane) => arenaRuns.find((run) =>
+          run.lane === lane && ["running", "timing"].includes(run.status)) || null,
+        ),
+        queue: this.getQueue(arena),
+        lastTeam: latestCompleted?.team || null,
+        lastResultMs: latestCompleted?.resultMs ?? null,
+      };
+    }
+
     const teamMap = new Map();
     for (const run of runs) {
-      if (run.status === "reset" || run.simulated) continue;
+      if (run.status !== "completed" || run.simulated || run.resultMs === null) continue;
       if (!teamMap.has(run.team)) {
-        teamMap.set(run.team, { team: run.team, lapCount: 0, bestLapMs: null, totalTimeMs: null, runs: 0 });
+        teamMap.set(run.team, { team: run.team, sprints: 0, bestSprintMs: null });
       }
       const team = teamMap.get(run.team);
-      team.lapCount += run.lapCount;
-      team.runs += 1;
-      if (run.bestLapMs !== null) {
-        team.bestLapMs = team.bestLapMs === null ? run.bestLapMs : Math.min(team.bestLapMs, run.bestLapMs);
-      }
-      if (run.status === "completed" &&
-          (team.totalTimeMs === null || run.totalTimeMs < team.totalTimeMs)) {
-        team.totalTimeMs = run.totalTimeMs;
-      }
+      team.sprints += 1;
+      team.bestSprintMs = team.bestSprintMs === null
+        ? run.resultMs
+        : Math.min(team.bestSprintMs, run.resultMs);
     }
     return {
-      settings,
-      activeRun,
+      arenas,
       runs,
-      leaderboard: [...teamMap.values()],
+      leaderboard: [...teamMap.values()].sort((a, b) =>
+        a.bestSprintMs - b.bestSprintMs || a.team.localeCompare(b.team)),
     };
   }
 
